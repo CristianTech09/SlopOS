@@ -1,7 +1,7 @@
 ENTRY(_start)
 SECTIONS
 {
-    . = 0x300000;
+    . = 0x3B0000;
     .text : { KEEP(*(.text.start)) *(.text*) }
     .rodata : { *(.rodata*) }
     .data : { *(.data*) }

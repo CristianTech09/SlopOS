@@ -55,6 +55,9 @@ read_loop:
 
     pop bx
     add bx, 512         ; advance buffer address by 512 bytes
+    jnc .address_ok
+    add word [load_segment], 0x1000 ; carry into the next 64 KiB window
+.address_ok:
 
     inc byte [current_sector]
     cmp byte [current_sector], 19
@@ -73,7 +76,7 @@ read_loop:
     ; (cylinder 0, head 1, sector 16) and is preloaded at 0x10000.
     cmp word [load_segment], 0
     jne filesystem_loaded
-    mov word [sectors_left], 36
+    mov word [sectors_left], 832
     mov word [load_segment], 0x1000
     mov byte [current_sector], 16
     mov byte [current_head], 1

@@ -9,7 +9,7 @@
 
 static char variable_names[VARIABLE_COUNT][VARIABLE_NAME];
 static char variable_values[VARIABLE_COUNT][VARIABLE_VALUE];
-static char current_directory[32] = "/";
+static char current_directory[64] = "/";
 
 static int equal(const char *a, const char *b) {
     uint32_t i = 0;
@@ -42,7 +42,7 @@ static int resolve_path(const char *input, char *output) {
     if (input[0] == '/') output[used++] = '/';
     else {
         used = length(current_directory);
-        if (used > 31) return -1;
+        if (used > 63) return -1;
         for (uint32_t i = 0; i < used; ++i) output[i] = current_directory[i];
     }
     output[used] = '\0';
@@ -63,7 +63,7 @@ static int resolve_path(const char *input, char *output) {
             continue;
         }
         uint32_t separator = used > 1 ? 1u : 0u;
-        if (used + separator + component_length > 31) return -1;
+        if (used + separator + component_length > 63) return -1;
         if (separator) output[used++] = '/';
         for (uint32_t j = 0; j < component_length; ++j)
             output[used++] = input[start + j];
@@ -130,8 +130,8 @@ static int remove_path(const char *path, int recursive) {
     return 0;
 }
 static void run_external(char **argv, uint32_t argc) {
-    char path[32];
-    char editor_argument[32];
+    char path[64];
+    char editor_argument[64];
     uint32_t n = length(argv[0]);
     int explicit_path = 0;
     for (uint32_t i = 0; i < n; ++i)
@@ -153,13 +153,23 @@ static void run_external(char **argv, uint32_t argc) {
         path[0]='/'; path[1]='b'; path[2]='i'; path[3]='n'; path[4]='/';
         for (uint32_t i = 0; i < n; ++i) path[5 + i] = argv[0][i];
         path[5 + n] = '\0';
+        /* Bare names search system commands first, then the GUI app directory. */
+        int32_t fd = slopos_call(SYS_FILE_OPEN, (uint32_t)path, FILE_READ, 0);
+        if (fd >= 0) {
+            (void)slopos_call(SYS_FILE_CLOSE, fd, 0, 0);
+        } else {
+            path[0]='/'; path[1]='a'; path[2]='p'; path[3]='p'; path[4]='s'; path[5]='/';
+            for (uint32_t i = 0; i < n; ++i) path[6 + i] = argv[0][i];
+            path[6 + n] = '\0';
+        }
     }
     const char *command_name = argv[0];
     for (uint32_t i = 0; argv[0][i]; ++i)
         if (argv[0][i] == '/') command_name = argv[0] + i + 1;
-    if (argc > 1 && equal(command_name, "sloptxt")) {
+    if (argc > 1 && (equal(command_name, "sloptxt") || equal(command_name, "brainfuck") ||
+                     equal(command_name, "texteditor"))) {
         if (resolve_path(argv[1], editor_argument) < 0) {
-            print_line("sloptxt: file path is too long or invalid");
+            print_line("slopsh: argument file path is too long or invalid");
             return;
         }
         argv[1] = editor_argument;
@@ -189,7 +199,7 @@ static void expand_variables(const char *input, char *output, uint32_t capacity)
     output[out]=0;
 }
 static int file_exists(const char *path) {
-    char absolute[32];
+    char absolute[64];
     if (resolve_path(path, absolute) < 0) return 0;
     int32_t fd=slopos_call(SYS_FILE_OPEN,(uint32_t)absolute,FILE_READ,0); if(fd>=0) { (void)slopos_call(SYS_FILE_CLOSE,fd,0,0); return 1; }
     slopos_dirent_t entry; return slopos_call(SYS_DIR_READ,(uint32_t)absolute,0,(uint32_t)&entry)>=0;
@@ -218,7 +228,7 @@ static int execute_command(char *line) {
     }
     else if(equal(argv[0],"help")) print_line("help cd ls cat cp mkdir rm [-r] touch pwd free fetch echo set read if/else/fi reboot shutdown exit");
     else if(equal(argv[0],"cd")) {
-        char target[32];
+        char target[64];
         if (argc > 2) print_line("usage: cd [directory]");
         else if (resolve_path(argc == 1 ? "/" : argv[1], target) < 0)
             print_line("cd: path is too long or invalid");
@@ -236,30 +246,30 @@ static int execute_command(char *line) {
     else if(equal(argv[0],"free")) print_heap_usage();
     else if(equal(argv[0],"clear")) (void)slopos_call(SYS_VGA_CLEAR,0x07,0,0);
     else if(equal(argv[0],"ls")) {
-        char path[32];
+        char path[64];
         if (resolve_path(argc > 1 ? argv[1] : current_directory, path) < 0)
             print_line("ls: path is too long or invalid");
         else list_directory(path);
     }
     else if(equal(argv[0],"cat")) {
-        char path[32];
+        char path[64];
         if(argc<2) print_line("usage: cat path");
         else if(resolve_path(argv[1],path)<0) print_line("cat: path is too long or invalid");
         else cat_file(path);
     }
     else if(equal(argv[0],"cp")) {
-        char source[32], destination[32];
+        char source[64], destination[64];
         if(argc<3) print_line("usage: cp source destination");
         else if(resolve_path(argv[1],source)<0||resolve_path(argv[2],destination)<0)
             print_line("cp: path is too long or invalid");
         else copy_file(source,destination);
     }
     else if(equal(argv[0],"mkdir")) {
-        char path[32];
+        char path[64];
         if(argc<2||resolve_path(argv[1],path)<0||slopos_call(SYS_DIR_MKDIR,(uint32_t)path,0,0)<0) print_line("mkdir: failed");
     }
     else if(equal(argv[0],"rm")) {
-        char path[32];
+        char path[64];
         if(argc>2&&equal(argv[1],"-r")) {
             if(resolve_path(argv[2],path)<0) print_line("rm: path is too long or invalid");
             else (void)remove_path(path,1);
@@ -269,7 +279,7 @@ static int execute_command(char *line) {
         } else print_line("usage: rm [-r] path");
     }
     else if(equal(argv[0],"touch")) {
-        char path[32];
+        char path[64];
         if(argc<2) print_line("usage: touch path");
         else if(resolve_path(argv[1],path)<0) print_line("touch: path is too long or invalid");
         else touch_file(path);

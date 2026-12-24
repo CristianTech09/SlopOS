@@ -6,8 +6,10 @@ import struct
 import sys
 
 SECTOR_SIZE = 512
-MAX_FS_SECTORS = 36
-ENTRY = struct.Struct("<32sIIB")
+MAX_FS_SECTORS = 832
+DIRECTORY_SECTORS = 8
+DATA_START = 2 + DIRECTORY_SECTORS
+ENTRY = struct.Struct("<64sIIB")
 
 
 def build_fs(output_path: pathlib.Path, files: list[tuple[str, pathlib.Path]],
@@ -30,7 +32,7 @@ def build_fs(output_path: pathlib.Path, files: list[tuple[str, pathlib.Path]],
         if parent != "/" and kinds.get(parent) != 1:
             raise ValueError(f"parent directory missing for {path}")
 
-    data_sector = 2
+    data_sector = DATA_START
     packed_entries = []
     payloads = []
     for path, data, kind in entries:
@@ -45,20 +47,20 @@ def build_fs(output_path: pathlib.Path, files: list[tuple[str, pathlib.Path]],
         packed_entries.append(ENTRY.pack(path.encode("ascii"), first_sector, size, kind))
 
     total_sectors = data_sector
-    if len(packed_entries) > SECTOR_SIZE // ENTRY.size:
-        raise ValueError("directory has too many entries for its single-sector table")
+    if len(packed_entries) > DIRECTORY_SECTORS * SECTOR_SIZE // ENTRY.size:
+        raise ValueError("directory has too many entries for its eight-sector table")
     if total_sectors > MAX_FS_SECTORS:
         raise ValueError(f"filesystem needs {total_sectors} sectors; maximum is {MAX_FS_SECTORS}")
 
     header = b"SLOP" + bytes(SECTOR_SIZE - 4)
-    directory = b"".join(packed_entries).ljust(SECTOR_SIZE, b"\0")
-    image = header + directory + b"".join(payloads)
+    directory = b"".join(packed_entries).ljust(DIRECTORY_SECTORS * SECTOR_SIZE, b"\0")
+    image = header + bytes(SECTOR_SIZE) + directory + b"".join(payloads)
     output_path.write_bytes(image)
     print(f"Filesystem image: {output_path} ({len(image)} bytes, {total_sectors} sectors)")
 
 
 def validate_path(path: str) -> str:
-    if not path.startswith("/") or path == "/" or len(path.encode("ascii")) > 31:
+    if not path.startswith("/") or path == "/" or len(path.encode("ascii")) > 63:
         raise ValueError(f"invalid filesystem path: {path}")
     components = path[1:].split("/")
     if any(not part or part in (".", "..") for part in components):

@@ -30,7 +30,17 @@ enum {
     SYS_REBOOT,
     SYS_VGA_CURSOR,
     SYS_KEY_EVENT,
-    SYS_SYSINFO
+    SYS_SYSINFO,
+    SYS_KEY_POLL,
+    SYS_MOUSE_READ,
+    SYS_FB_CAPTURE,
+    SYS_FB_PASTE,
+    SYS_VTY_CREATE,
+    SYS_VTY_READ,
+    SYS_VTY_KEY,
+    SYS_VTY_CLOSE,
+    SYS_PROC_POLL,
+    SYS_PROC_GUI_CHILD
 };
 
 enum { SLOPOS_VIDEO_TEXT = 0, SLOPOS_VIDEO_FRAMEBUFFER = 1 };
@@ -53,6 +63,17 @@ typedef struct __attribute__((packed)) {
     uint32_t size_bytes;
     uint8_t type;
 } slopos_dirent_t;
+
+typedef struct __attribute__((packed)) {
+    int16_t dx;
+    int16_t dy;
+    uint8_t buttons;
+} slopos_mouse_event_t;
+
+typedef struct __attribute__((packed)) {
+    uint16_t cells[2000];
+    uint16_t cursor;
+} slopos_vty_snapshot_t;
 
 typedef struct __attribute__((packed)) {
     char os_name[16];

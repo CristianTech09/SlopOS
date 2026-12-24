@@ -4,13 +4,26 @@
 #define SECTOR_SIZE 512u
 #define FS_ADDRESS 0x10000u
 #define FS_START_LBA 33u
-#define FS_SECTORS 36u
+#define FS_SECTORS 832u
+#define FS_DIRECTORY_SECTORS 8u
+#define FS_DATA_START (2u + FS_DIRECTORY_SECTORS)
 #define FS_BYTES (FS_SECTORS * SECTOR_SIZE)
 #define FLOPPY_TOTAL_BYTES 1474560u
 #define INIT_ADDRESS 0x80000u
 #define INIT_LIMIT 0x10000u
 #define SHELL_ADDRESS 0x200000u
-#define EXEC_ADDRESS 0x300000u
+#define DESKTOP_ADDRESS 0x180000u
+#define EDITOR_ADDRESS 0x280000u
+#define APP_TERMINAL_ADDRESS 0x300000u
+#define APP_PAINT_ADDRESS 0x310000u
+#define APP_FILES_ADDRESS 0x340000u
+#define APP_TEXT_ADDRESS 0x350000u
+#define APP_TRIS_ADDRESS 0x360000u
+#define APP_SNAKE_ADDRESS 0x370000u
+#define APP_FLAPPY_ADDRESS 0x380000u
+#define APP_MINES_ADDRESS 0x390000u
+#define FETCH_ADDRESS 0x3A0000u
+#define BRAINFUCK_ADDRESS 0x3B0000u
 #define EXEC_LIMIT 0x10000u
 #define VGA_MEMORY ((volatile uint8_t *)0xA0000)
 #define VGA_TEXT_MEMORY ((volatile uint16_t *)0xB8000)
@@ -22,12 +35,14 @@
 #define HEAP_LENGTH ((uint16_t *)(HEAP_METADATA_ADDRESS + HEAP_BLOCKS))
 #define MAX_FILES 8
 #define MAX_OPEN_FILES 8
+#define MAX_VTYS 4u
+#define VTY_INPUT_SIZE 128u
 #define PROCESS_STACK_SIZE 4096u
 #define PROCESS_STACK_BASE 0x400000u
-#define DIRECTORY_ENTRIES (SECTOR_SIZE / sizeof(fs_entry_t))
+#define DIRECTORY_ENTRIES ((FS_DIRECTORY_SECTORS * SECTOR_SIZE) / sizeof(fs_entry_t))
 
 typedef struct __attribute__((packed)) {
-    char name[32];
+    char name[64];
     uint32_t first_sector;
     uint32_t size_bytes;
     uint8_t attributes;
@@ -60,6 +75,8 @@ typedef struct {
     char **arguments;
     int32_t exit_status;
     uint8_t state; /* 0 free, 1 runnable, 2 exited */
+    uint8_t vty_id;
+    uint8_t parent_id;
 } process_t;
 
 extern void syscall_stub(void);
@@ -67,10 +84,11 @@ extern void switch_context(uint32_t *saved_stack, uint32_t next_stack);
 extern int32_t bios_write_sector(uint32_t lba, const void *source);
 extern int32_t bios_set_video_mode(uint32_t mode);
 extern uint32_t bios_read_key(void);
+extern int32_t bios_poll_key(void);
 static void machine_shutdown(void) __attribute__((noreturn));
 
 static idt_gate_t idt[256];
-static uint8_t file_system[FS_BYTES];
+#define file_system ((uint8_t *)FS_ADDRESS)
 static open_file_t open_files[MAX_OPEN_FILES];
 static uint8_t fs_mounted;
 static uint8_t video_mode;
@@ -78,6 +96,18 @@ static uint32_t text_cursor;
 static process_t processes[MAX_PROCESSES];
 static uint32_t current_process;
 static uint32_t process_count;
+static uint8_t mouse_packet[3];
+static uint8_t mouse_packet_index;
+static uint8_t keyboard_shift, keyboard_caps, keyboard_control, keyboard_extended;
+typedef struct {
+    uint16_t cells[2000];
+    uint16_t cursor;
+    uint16_t input[VTY_INPUT_SIZE];
+    uint8_t input_head;
+    uint8_t input_count;
+    uint8_t active;
+} vty_t;
+static vty_t vtys[MAX_VTYS];
 
 static void zero_bytes(void *destination, uint32_t length) {
     uint8_t *out = (uint8_t *)destination;
@@ -128,26 +158,31 @@ static int fs_is_valid(void) {
     uint8_t *fs = (uint8_t *)FS_ADDRESS;
     if (fs[0] != 'S' || fs[1] != 'L' || fs[2] != 'O' || fs[3] != 'P')
         return 0;
-    copy_bytes(file_system, fs, FS_BYTES);
     fs_mounted = 1;
     return 1;
 }
 
-static fs_entry_t *directory(void) {
-    return (fs_entry_t *)(file_system + SECTOR_SIZE);
+static int flush_directory(void) {
+    for (uint32_t i = 0; i < FS_DIRECTORY_SECTORS; ++i)
+        if (bios_write_sector(FS_START_LBA + 2 + i, file_system + (2 + i) * SECTOR_SIZE) != 0) return -1;
+    return 0;
 }
 
-static int name_equal(const char stored[32], const char *path) {
+static fs_entry_t *directory(void) {
+    return (fs_entry_t *)(file_system + 2u * SECTOR_SIZE);
+}
+
+static int name_equal(const char stored[64], const char *path) {
     uint32_t i = 0;
-    while (i < 32 && path[i] && stored[i] == path[i]) ++i;
-    return i < 32 && stored[i] == '\0' && path[i] == '\0';
+    while (i < 64 && path[i] && stored[i] == path[i]) ++i;
+    return i < 64 && stored[i] == '\0' && path[i] == '\0';
 }
 
 static int valid_path(const char *path) {
     if (!path || path[0] != '/') return 0;
     if (path[1] == '\0') return 1;
     uint32_t length = 0, component_start = 1;
-    while (length < 32 && path[length]) {
+    while (length < 64 && path[length]) {
         if (length && path[length] == '/') {
             uint32_t component_length = length - component_start;
             if (!component_length || (component_length == 1 && path[component_start] == '.') ||
@@ -156,7 +191,7 @@ static int valid_path(const char *path) {
         }
         ++length;
     }
-    if (length < 2 || length >= 32 || component_start == length) return 0;
+    if (length < 2 || length >= 64 || component_start == length) return 0;
     uint32_t component_length = length - component_start;
     return !(component_length == 1 && path[component_start] == '.') &&
            !(component_length == 2 && path[component_start] == '.' && path[component_start + 1] == '.');
@@ -177,7 +212,7 @@ static int path_equals(const char *left, const char *right) {
 }
 
 static int parent_exists(const char *path) {
-    char parent[32];
+    char parent[64];
     uint32_t length = 0, last_slash = 0;
     while (path[length]) { if (path[length] == '/') last_slash = length; ++length; }
     if (last_slash == 0 || last_slash == 1) return 1;
@@ -197,7 +232,7 @@ static int32_t make_directory(const char *path) {
             zero_bytes(&entries[i], sizeof(entries[i]));
             for (uint32_t j = 0; path[j]; ++j) entries[i].name[j] = path[j];
             entries[i].attributes = SLOPOS_ENTRY_DIRECTORY;
-            return bios_write_sector(FS_START_LBA + 1, file_system + SECTOR_SIZE);
+            return flush_directory();
         }
     }
     return -1;
@@ -210,7 +245,7 @@ static int32_t delete_file(const char *path) {
     for (uint32_t i = 0; i < MAX_OPEN_FILES; ++i)
         if (open_files[i].used && &directory()[open_files[i].entry_index] == entry) return -1;
     zero_bytes(entry, sizeof(*entry));
-    return bios_write_sector(FS_START_LBA + 1, file_system + SECTOR_SIZE);
+    return flush_directory();
 }
 
 static int32_t remove_directory(const char *path) {
@@ -227,7 +262,7 @@ static int32_t remove_directory(const char *path) {
         if (j == length && entries[i].name[j] == '/') return -1;
     }
     zero_bytes(entry, sizeof(*entry));
-    return bios_write_sector(FS_START_LBA + 1, file_system + SECTOR_SIZE);
+    return flush_directory();
 }
 
 static int path_is_immediate_child(const char *path, const char *parent, uint32_t *base) {
@@ -295,7 +330,7 @@ static int32_t open_file(const char *path, uint32_t flags) {
         metadata_changed = 1;
     }
     if (metadata_changed &&
-        bios_write_sector(FS_START_LBA + 1, file_system + SECTOR_SIZE) != 0)
+        flush_directory() != 0)
         return -1;
 
     for (uint32_t fd = 0; fd < MAX_OPEN_FILES; ++fd) {
@@ -318,7 +353,7 @@ static int extent_is_free(uint32_t start, uint32_t count, int ignore) {
     fs_entry_t *entries = directory();
     uint32_t end = start + count;
     for (uint32_t i = 0; i < DIRECTORY_ENTRIES; ++i) {
-        if ((int)i == ignore || entries[i].size_bytes == 0 || entries[i].first_sector < 2)
+        if ((int)i == ignore || entries[i].size_bytes == 0 || entries[i].first_sector < FS_DATA_START)
             continue;
         uint32_t other_start = entries[i].first_sector;
         uint32_t other_end = other_start + sectors_for_bytes(entries[i].size_bytes);
@@ -329,13 +364,13 @@ static int extent_is_free(uint32_t start, uint32_t count, int ignore) {
 
 static int ensure_file_capacity(fs_entry_t *entry, uint32_t size) {
     uint32_t required = sectors_for_bytes(size);
-    if (required == 0 || required > FS_SECTORS - 2) return 0;
+    if (required == 0 || required > FS_SECTORS - FS_DATA_START) return 0;
     uint32_t current = sectors_for_bytes(entry->size_bytes);
     if (entry->first_sector >= 2 && current >= required &&
         extent_is_free(entry->first_sector, required, (int)(entry - directory())))
         return 1;
 
-    for (uint32_t start = 2; start + required <= FS_SECTORS; ++start) {
+    for (uint32_t start = FS_DATA_START; start + required <= FS_SECTORS; ++start) {
         if (extent_is_free(start, required, (int)(entry - directory()))) {
             uint8_t *old_data = entry->first_sector >= 2
                 ? file_system + entry->first_sector * SECTOR_SIZE : 0;
@@ -367,7 +402,7 @@ static int32_t write_file(int32_t fd, const void *buffer, uint32_t length) {
         !(open_files[fd].flags & FILE_WRITE)) return -1;
     if (length == 0) return 0;
     uint32_t offset = open_files[fd].offset;
-    if (length > (FS_SECTORS - 2) * SECTOR_SIZE - offset) return -1;
+    if (length > (FS_SECTORS - FS_DATA_START) * SECTOR_SIZE - offset) return -1;
     uint32_t end = offset + length;
     fs_entry_t *entry = &directory()[open_files[fd].entry_index];
     if (!ensure_file_capacity(entry, end)) return -1;
@@ -385,8 +420,7 @@ static int32_t write_file(int32_t fd, const void *buffer, uint32_t length) {
                               file_system + sector * SECTOR_SIZE) != 0)
             return -1;
     }
-    if (bios_write_sector(FS_START_LBA + 1,
-                          file_system + SECTOR_SIZE) != 0)
+    if (flush_directory() != 0)
         return -1;
     return (int32_t)length;
 }
@@ -437,7 +471,7 @@ static int32_t get_system_info(slopos_sysinfo_t *info) {
     for (uint32_t i = 0; i < DIRECTORY_ENTRIES; ++i) {
         fs_entry_t *entry = &entries[i];
         if (!entry->name[0] || entry->attributes == SLOPOS_ENTRY_DIRECTORY ||
-            !entry->size_bytes || entry->first_sector < 2 ||
+            !entry->size_bytes || entry->first_sector < FS_DATA_START ||
             entry->first_sector >= FS_SECTORS) continue;
         uint32_t sector_count = sectors_for_bytes(entry->size_bytes);
         for (uint32_t j = 0; j < sector_count && entry->first_sector + j < FS_SECTORS; ++j)
@@ -451,7 +485,165 @@ static int32_t get_system_info(slopos_sysinfo_t *info) {
     return 0;
 }
 
+static uint8_t io_in8(uint16_t port) {
+    uint8_t value;
+    __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static void io_out8(uint16_t port, uint8_t value) {
+    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static int mouse_wait_input(void) {
+    for (uint32_t i = 0; i < 100000u; ++i)
+        if (!(io_in8(0x64) & 2u)) return 1;
+    return 0;
+}
+
+static int mouse_wait_output(void) {
+    for (uint32_t i = 0; i < 100000u; ++i)
+        if (io_in8(0x64) & 1u) return 1;
+    return 0;
+}
+
+static void initialize_mouse(void) {
+    if (!mouse_wait_input()) return;
+    io_out8(0x64, 0xA8); /* enable the auxiliary PS/2 port */
+    if (!mouse_wait_input()) return;
+    io_out8(0x64, 0x20);
+    if (!mouse_wait_output()) return;
+    uint8_t config = io_in8(0x60);
+    config = (uint8_t)((config | 2u) & (uint8_t)~0x20u);
+    if (!mouse_wait_input()) return;
+    io_out8(0x64, 0x60);
+    if (!mouse_wait_input()) return;
+    io_out8(0x60, config);
+    if (!mouse_wait_input()) return;
+    io_out8(0x64, 0xD4);
+    if (!mouse_wait_input()) return;
+    io_out8(0x60, 0xF4); /* stream mode */
+    if (mouse_wait_output()) (void)io_in8(0x60); /* ACK */
+    mouse_packet_index = 0;
+}
+
+static int32_t mouse_read(slopos_mouse_event_t *event) {
+    if (!event) return -1;
+    while (io_in8(0x64) & 1u) {
+        uint8_t status = io_in8(0x64);
+        if (!(status & 0x20u)) break; /* leave keyboard data for the BIOS thunk */
+        uint8_t value = io_in8(0x60);
+        if (mouse_packet_index == 0 && (!(value & 0x08u) || (value & 0xC0u))) continue;
+        mouse_packet[mouse_packet_index++] = value;
+        if (mouse_packet_index == 3) {
+            mouse_packet_index = 0;
+            event->dx = (int8_t)mouse_packet[1];
+            event->dy = (int16_t)-(int8_t)mouse_packet[2];
+            event->buttons = mouse_packet[0] & 7u;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t schedule_next(void);
+
+static vty_t *get_vty(uint32_t id) {
+    if (!id || id > MAX_VTYS || !vtys[id - 1].active) return 0;
+    return &vtys[id - 1];
+}
+
+static int32_t vty_write(vty_t *vty, const char *text, uint8_t attribute) {
+    if (!vty || !text) return -1;
+    int32_t written = 0;
+    while (*text) {
+        char ch = *text++;
+        if (ch == '\n') vty->cursor = (uint16_t)((vty->cursor / 80u + 1u) * 80u);
+        else if (ch == '\r') vty->cursor = (uint16_t)((vty->cursor / 80u) * 80u);
+        else if (ch == '\b') {
+            if (vty->cursor) --vty->cursor;
+            vty->cells[vty->cursor] = ((uint16_t)attribute << 8) | ' ';
+        } else {
+            if (vty->cursor < 2000) vty->cells[vty->cursor] = ((uint16_t)attribute << 8) | (uint8_t)ch;
+            ++vty->cursor;
+        }
+        if (vty->cursor >= 2000) {
+            for (uint32_t i = 0; i < 1920; ++i) vty->cells[i] = vty->cells[i + 80];
+            for (uint32_t i = 1920; i < 2000; ++i) vty->cells[i] = ((uint16_t)attribute << 8) | ' ';
+            vty->cursor = 1920;
+        }
+        ++written;
+    }
+    return written;
+}
+
+static int32_t vty_read_event(vty_t *vty) {
+    if (!vty) return -1;
+    while (!vty->input_count) {
+        if (schedule_next() < 0) return -1;
+    }
+    uint16_t key = vty->input[vty->input_head];
+    vty->input_head = (uint8_t)((vty->input_head + 1u) % VTY_INPUT_SIZE);
+    --vty->input_count;
+    return key;
+}
+
+static int32_t vty_read_key(vty_t *vty) {
+    int32_t event = vty_read_event(vty);
+    if (event < 0) return event;
+    uint8_t key = (uint8_t)event;
+    if (key == '\r') return '\n';
+    if (key == 0x7Fu) return '\b';
+    return key;
+}
+
+static int32_t vty_create(void) {
+    for (uint32_t i = 0; i < MAX_VTYS; ++i) {
+        if (vtys[i].active) continue;
+        zero_bytes(&vtys[i], sizeof(vtys[i]));
+        for (uint32_t c = 0; c < 2000; ++c) vtys[i].cells[c] = 0x0F20;
+        vtys[i].active = 1;
+        processes[current_process].vty_id = (uint8_t)(i + 1);
+        return (int32_t)(i + 1);
+    }
+    return -1;
+}
+
+static int32_t keyboard_poll(void) {
+    static const char normal[128] = {
+        [0x02]='1',[0x03]='2',[0x04]='3',[0x05]='4',[0x06]='5',[0x07]='6',[0x08]='7',[0x09]='8',[0x0A]='9',[0x0B]='0',
+        [0x0C]='-',[0x0D]='=',[0x0E]='\b',[0x0F]='\t',[0x10]='q',[0x11]='w',[0x12]='e',[0x13]='r',[0x14]='t',[0x15]='y',[0x16]='u',[0x17]='i',[0x18]='o',[0x19]='p',
+        [0x1A]='[',[0x1B]=']',[0x1C]='\r',[0x1E]='a',[0x1F]='s',[0x20]='d',[0x21]='f',[0x22]='g',[0x23]='h',[0x24]='j',[0x25]='k',[0x26]='l',[0x27]=';',[0x28]='\'',[0x29]='`',
+        [0x2B]='\\',[0x2C]='z',[0x2D]='x',[0x2E]='c',[0x2F]='v',[0x30]='b',[0x31]='n',[0x32]='m',[0x33]=',',[0x34]='.',[0x35]='/',[0x39]=' ',[0x1D]=0
+    };
+    static const char shifted[128] = {
+        [0x02]='!',[0x03]='@',[0x04]='#',[0x05]='$',[0x06]='%',[0x07]='^',[0x08]='&',[0x09]='*',[0x0A]='(',[0x0B]=')',
+        [0x0C]='_',[0x0D]='+',[0x1A]='{',[0x1B]='}',[0x27]=':',[0x28]='"',[0x29]='~',[0x2B]='|',[0x33]='<',[0x34]='>',[0x35]='?'
+    };
+    while (io_in8(0x64) & 1u) {
+        uint8_t status = io_in8(0x64);
+        if (status & 0x20u) break;
+        uint8_t scan = io_in8(0x60);
+        if (scan == 0xE0u) { keyboard_extended = 1; continue; }
+        uint8_t extended = keyboard_extended;
+        keyboard_extended = 0;
+        uint8_t release = scan & 0x80u;
+        scan &= 0x7Fu;
+        if (!extended && (scan == 0x2A || scan == 0x36)) { keyboard_shift = !release; continue; }
+        if (!extended && scan == 0x1D) { keyboard_control = !release; continue; }
+        if (!extended && scan == 0x3A && !release) { keyboard_caps ^= 1u; continue; }
+        if (release) continue;
+        uint8_t ascii = extended ? 0 : (uint8_t)(keyboard_shift && shifted[scan] ? shifted[scan] : normal[scan]);
+        if (scan >= 0x10 && scan <= 0x32 && normal[scan] >= 'a' && normal[scan] <= 'z' && (keyboard_shift ^ keyboard_caps))
+            ascii = (uint8_t)(normal[scan] - 'a' + 'A');
+        if (keyboard_control && ascii >= 'a' && ascii <= 'z') ascii = (uint8_t)(ascii - 'a' + 1);
+        return (int32_t)(((uint16_t)scan << 8) | ascii);
+    }
+    return -1;
+}
+
 static int32_t keyboard_read(void) {
+    if (processes[current_process].vty_id) return vty_read_key(get_vty(processes[current_process].vty_id));
     uint8_t key = (uint8_t)(bios_read_key() & 0xFFu);
     if (key == '\r') return '\n';
     if (key == 0x7Fu) return '\b';
@@ -533,6 +725,8 @@ static int32_t spawn_process_args(void (*entry)(void), uint32_t argument_count,
         processes[i].argument_count = argument_count;
         processes[i].arguments = arguments;
         processes[i].exit_status = 0;
+        processes[i].vty_id = processes[current_process].vty_id;
+        processes[i].parent_id = (uint8_t)current_process;
         processes[i].state = 1;
         ++process_count;
         return (int32_t)i;
@@ -544,23 +738,60 @@ static int32_t spawn_process(void (*entry)(void)) {
     return spawn_process_args(entry, 0, 0);
 }
 
+static uint32_t executable_address(const char *path) {
+    if (path_equals(path, "/bin/slopsh")) return SHELL_ADDRESS;
+    if (path_equals(path, "/bin/slopdex")) return DESKTOP_ADDRESS;
+    if (path_equals(path, "/bin/sloptxt")) return EDITOR_ADDRESS;
+    if (path_equals(path, "/bin/fetch")) return FETCH_ADDRESS;
+    if (path_equals(path, "/bin/brainfuck")) return BRAINFUCK_ADDRESS;
+    if (path_equals(path, "/apps/terminal")) return APP_TERMINAL_ADDRESS;
+    if (path_equals(path, "/apps/paint")) return APP_PAINT_ADDRESS;
+    if (path_equals(path, "/apps/filemanager")) return APP_FILES_ADDRESS;
+    if (path_equals(path, "/apps/texteditor")) return APP_TEXT_ADDRESS;
+    if (path_equals(path, "/apps/tris")) return APP_TRIS_ADDRESS;
+    if (path_equals(path, "/apps/snake")) return APP_SNAKE_ADDRESS;
+    if (path_equals(path, "/apps/flappybird")) return APP_FLAPPY_ADDRESS;
+    if (path_equals(path, "/apps/minesweeper")) return APP_MINES_ADDRESS;
+    return 0;
+}
+
+static int is_gui_entry(uint32_t address) {
+    return address == APP_TERMINAL_ADDRESS || address == APP_PAINT_ADDRESS ||
+           address == APP_FILES_ADDRESS || address == APP_TEXT_ADDRESS ||
+           address == APP_TRIS_ADDRESS || address == APP_SNAKE_ADDRESS ||
+           address == APP_FLAPPY_ADDRESS || address == APP_MINES_ADDRESS;
+}
+
+static int process_descends_from(uint32_t child, uint32_t ancestor) {
+    for (uint32_t depth = 0; depth < MAX_PROCESSES; ++depth) {
+        if (child == ancestor) return 1;
+        if (child >= MAX_PROCESSES || processes[child].parent_id == child) return 0;
+        uint32_t parent = processes[child].parent_id;
+        if (parent == child) return 0;
+        child = parent;
+    }
+    return 0;
+}
+
 static int32_t execute_file(const char *path, uint32_t argument_count,
                              char **arguments) {
     if (!fs_is_valid() || !valid_path(path)) return -1;
     if (argument_count > 16 || (argument_count && !arguments)) return -1;
     fs_entry_t *entry = find_entry(path);
     if (!entry || entry->attributes == SLOPOS_ENTRY_DIRECTORY ||
-        entry->first_sector < 2 || entry->first_sector >= FS_SECTORS ||
+        entry->first_sector < FS_DATA_START || entry->first_sector >= FS_SECTORS ||
         !entry->size_bytes || entry->size_bytes > EXEC_LIMIT) return -1;
     uint32_t sectors = sectors_for_bytes(entry->size_bytes);
     if (sectors > FS_SECTORS - entry->first_sector) return -1;
-    uint32_t address = path_equals(path, "/bin/slopsh") ? SHELL_ADDRESS : EXEC_ADDRESS;
+    uint32_t address = executable_address(path);
+    if (!address) return -1;
     for (uint32_t i = 0; i < MAX_PROCESSES; ++i)
         if (processes[i].state == 1 && processes[i].entry == (void (*)(void))address) {
             if (address == SHELL_ADDRESS)
                 return spawn_process_args((void (*)(void))address, argument_count, arguments);
             return -1; /* non-shell fixed-address command slots are single-instance */
         }
+    zero_bytes((void *)address, address == DESKTOP_ADDRESS ? 256u * 1024u : EXEC_LIMIT);
     copy_bytes((void *)address,
                file_system + entry->first_sector * SECTOR_SIZE,
                entry->size_bytes);
@@ -604,7 +835,7 @@ int32_t syscall_dispatch(uint32_t number, uint32_t a, uint32_t b, uint32_t c) {
         return fs_is_valid() ? write_file((int32_t)a, (const void *)b, c) : -1;
     case SYS_FILE_SEEK:
         if ((int32_t)a < 0 || a >= MAX_OPEN_FILES || !open_files[a].used ||
-            b > (FS_SECTORS - 2) * SECTOR_SIZE) return -1;
+            b > (FS_SECTORS - FS_DATA_START) * SECTOR_SIZE) return -1;
         open_files[a].offset = b;
         return (int32_t)b;
     case SYS_FILE_CLOSE:
@@ -644,6 +875,8 @@ int32_t syscall_dispatch(uint32_t number, uint32_t a, uint32_t b, uint32_t c) {
         }
     case SYS_VIDEO_SET:
         if (a > SLOPOS_VIDEO_FRAMEBUFFER) return -1;
+        if (processes[current_process].vty_id)
+            return a == SLOPOS_VIDEO_TEXT ? 0 : -1;
         if (video_mode == a) return 0;
         if (bios_set_video_mode(a) != 0) return -1;
         video_mode = (uint8_t)a;
@@ -651,22 +884,90 @@ int32_t syscall_dispatch(uint32_t number, uint32_t a, uint32_t b, uint32_t c) {
         if (video_mode == SLOPOS_VIDEO_TEXT) set_vga_cursor(text_cursor);
         return 0;
     case SYS_VGA_CLEAR:
+        if (processes[current_process].vty_id) {
+            vty_t *vty = get_vty(processes[current_process].vty_id);
+            if (!vty) return -1;
+            for (uint32_t i = 0; i < 2000; ++i) vty->cells[i] = ((uint16_t)(uint8_t)a << 8) | ' ';
+            vty->cursor = 0;
+            return 0;
+        }
         if (video_mode != SLOPOS_VIDEO_TEXT) return -1;
         for (uint32_t i = 0; i < 2000; ++i) VGA_TEXT_MEMORY[i] = ((uint16_t)(uint8_t)a << 8) | ' ';
         text_cursor = 0;
         set_vga_cursor(text_cursor);
         return 0;
     case SYS_VGA_WRITE:
-        return vga_write((const char *)a, (uint8_t)b);
+        return processes[current_process].vty_id
+            ? vty_write(get_vty(processes[current_process].vty_id), (const char *)a, (uint8_t)b)
+            : vga_write((const char *)a, (uint8_t)b);
     case SYS_KEY_READ:
-        return video_mode == SLOPOS_VIDEO_TEXT ? keyboard_read() : -1;
+        return keyboard_read();
     case SYS_VGA_CURSOR:
-        if (video_mode != SLOPOS_VIDEO_TEXT || a >= 2000u) return -1;
+        if (a >= 2000u) return -1;
+        if (processes[current_process].vty_id) {
+            vty_t *vty = get_vty(processes[current_process].vty_id);
+            if (!vty) return -1;
+            vty->cursor = (uint16_t)a;
+            return 0;
+        }
+        if (video_mode != SLOPOS_VIDEO_TEXT) return -1;
         text_cursor = a;
         set_vga_cursor(text_cursor);
         return 0;
     case SYS_KEY_EVENT:
-        return video_mode == SLOPOS_VIDEO_TEXT ? (int32_t)(bios_read_key() & 0xFFFFu) : -1;
+        if (processes[current_process].vty_id)
+            return vty_read_event(get_vty(processes[current_process].vty_id));
+        return (int32_t)(bios_read_key() & 0xFFFFu);
+    case SYS_KEY_POLL:
+        return keyboard_poll();
+    case SYS_MOUSE_READ:
+        return mouse_read((slopos_mouse_event_t *)a);
+    case SYS_FB_CAPTURE:
+        if (video_mode != SLOPOS_VIDEO_FRAMEBUFFER || !a) return -1;
+        copy_bytes((void *)a, (const void *)VGA_MEMORY, SLOPOS_FB_PIXELS);
+        return (int32_t)SLOPOS_FB_PIXELS;
+    case SYS_FB_PASTE:
+        if (video_mode != SLOPOS_VIDEO_FRAMEBUFFER || !a) return -1;
+        copy_bytes((void *)VGA_MEMORY, (const void *)a, SLOPOS_FB_PIXELS);
+        return (int32_t)SLOPOS_FB_PIXELS;
+    case SYS_VTY_CREATE:
+        return vty_create();
+    case SYS_VTY_READ: {
+        vty_t *vty = get_vty(a);
+        slopos_vty_snapshot_t *snapshot = (slopos_vty_snapshot_t *)b;
+        if (!vty || !snapshot) return -1;
+        copy_bytes(snapshot->cells, vty->cells, sizeof(vty->cells));
+        snapshot->cursor = vty->cursor;
+        return 0;
+    }
+    case SYS_VTY_KEY: {
+        vty_t *vty = get_vty(a);
+        if (!vty || vty->input_count >= VTY_INPUT_SIZE) return -1;
+        uint32_t tail = (vty->input_head + vty->input_count) % VTY_INPUT_SIZE;
+        vty->input[tail] = (uint16_t)b;
+        ++vty->input_count;
+        return 0;
+    }
+    case SYS_VTY_CLOSE: {
+        vty_t *vty = get_vty(a);
+        if (!vty) return -1;
+        vty->active = 0;
+        if (processes[current_process].vty_id == a) processes[current_process].vty_id = 0;
+        return 0;
+    }
+    case SYS_PROC_POLL:
+        if (a >= MAX_PROCESSES || a == current_process || processes[a].state == 0) return -1;
+        if (processes[a].state == 1) return 1;
+        processes[a].state = 0;
+        processes[a].entry = 0;
+        return 0;
+    case SYS_PROC_GUI_CHILD:
+        if (a >= MAX_PROCESSES || processes[a].state == 0) return 0;
+        for (uint32_t i = 1; i < MAX_PROCESSES; ++i)
+            if (processes[i].state == 1 &&
+                is_gui_entry((uint32_t)processes[i].entry) &&
+                process_descends_from(i, a)) return 1;
+        return 0;
     case SYS_SYSINFO:
         return get_system_info((slopos_sysinfo_t *)a);
     case SYS_PROC_EXEC:
@@ -712,13 +1013,14 @@ static void machine_shutdown(void) {
 void main(void) {
     initialize_heap();
     initialize_idt();
+    initialize_mouse();
     video_mode = SLOPOS_VIDEO_FRAMEBUFFER;
     current_process = 0;
     processes[0].state = 1;
     process_count = 1;
     if (!fs_is_valid()) stop_with_color(4);
     fs_entry_t *init = find_entry("/init");
-    if (!init || init->first_sector < 2 || init->first_sector >= FS_SECTORS ||
+    if (!init || init->first_sector < FS_DATA_START || init->first_sector >= FS_SECTORS ||
         !init->size_bytes || init->size_bytes > INIT_LIMIT ||
         init->size_bytes > FS_BYTES - init->first_sector * SECTOR_SIZE)
         stop_with_color(4);

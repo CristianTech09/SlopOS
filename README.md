@@ -22,11 +22,14 @@ This is a learning and exploration project, not an attempt to build a practical 
 - Edit small text files with `sloptxt` (up to 4096 bytes).
 - Run `fetch` to show the SlopOS logo, kernel name, heap use, and floppy use.
 - Run `brainfuck` to interpret Brainfuck source files.
+- Start SlopDex, a graphical 320x200 desktop with a mouse driven Start menu and live CMOS clock/date.
+- Launch windowed terminal, paint, file manager, text editor, and games from `/apps`.
+- Run real `slopsh` inside the graphical terminal, with VTY scrollback and app commands resolved from `/apps` as well as `/bin`. Bundled executables each have a separate load slot, including `fetch` and `brainfuck`.
 - Offer a 320×200, 256-color framebuffer mode and an 80×25 text mode, keyboard input, a heap, and cooperative process execution.
 
 The shell commands include `help`, `cd`, `ls`, `cat`, `cp`, `mkdir`, `rm` (including `rm -r`), `touch`, `pwd`, `free`, `clear`, `echo`, `set`, `read`, `fetch`, `if`/`else`/`fi`, `reboot`, `shutdown`, and `exit`. Scripts support variable expansion and simple conditions.
 
-The filesystem and machine are deliberately small: the filesystem is limited to 36 sectors (18 KiB), the image is a 1.44 MiB floppy, and executable flat binaries are limited to 64 KiB. Processes are cooperative, share one address space, and have no protection or preemption. Treat this as experimental software and keep a copy of any floppy image whose contents matter.
+The filesystem and machine are deliberately small: the filesystem preloads up to 832 sectors (416 KiB) from the floppy, the image is a 1.44 MiB floppy, the directory table holds 56 entries, and executable flat binaries are limited to 64 KiB. SlopDex supports PS/2 mouse input and provides a small graphics SDK for draggable app windows. The example Brainfuck and SlopSh files are installed in the filesystem at `/examples`. Processes are cooperative, share one address space, and have no protection or preemption. Treat this as experimental software and keep a copy of any floppy image whose contents matter.
 
 ## Requirements
 
@@ -75,6 +78,9 @@ kernel/    32-bit kernel, BIOS helpers, syscall interface, linker script
 init/      Initial user program and startup shell script
 shell/     SlopSh command interpreter
 textedit/  SlopTxt text editor
+desktop/  SlopDex graphical desktop server
+apps/     Bundled app sources and link scripts
+examples/ Build-time background and HelloWorld source files (HelloWorld files are installed in /examples)
 fetch/     System information and ASCII logo utility
 brainfuck/ Brainfuck interpreter
 create_fs.py  Builds the initial filesystem image

@@ -2,6 +2,7 @@
 [GLOBAL bios_write_sector]
 [GLOBAL bios_set_video_mode]
 [GLOBAL bios_read_key]
+[GLOBAL bios_poll_key]
 [EXTERN gdt_descriptor]
 
 ; int bios_write_sector(uint32_t lba, const void *source)
@@ -237,12 +238,83 @@ pm32_key_return:
     movzx eax, word [bios_key]
     ret
 
+
+; int bios_poll_key(void): return 1 and store BIOS key, or 0 if no key.
+bios_poll_key:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+    mov [bios_saved_esp], esp
+    sidt [bios_saved_idtr]
+    cli
+    jmp 0x18:poll_pm16_entry
+
+[BITS 16]
+poll_pm16_entry:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov eax, cr0
+    and eax, 0xFFFFFFFE
+    mov cr0, eax
+    jmp 0x0000:poll_real_entry
+
+poll_real_entry:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0xF000
+    lidt [bios_real_idtr]
+    mov ah, 0x01
+    int 0x16
+    jz .no_key
+    xor ah, ah
+    int 0x16
+    mov [bios_key], ax
+    mov byte [bios_key_ready], 1
+    jmp .return
+.no_key:
+    mov byte [bios_key_ready], 0
+.return:
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0xF000
+    lgdt [gdt_descriptor]
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    jmp 0x08:pm32_poll_return
+
+[BITS 32]
+pm32_poll_return:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    lidt [bios_saved_idtr]
+    mov esp, [bios_saved_esp]
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    movzx eax, byte [bios_key_ready]
+    ret
+
 section .data
 bios_saved_esp dd 0
 bios_lba       dd 0
 bios_status    db 0
 bios_video_mode dw 0
 bios_key        dw 0
+bios_key_ready  db 0
 bios_saved_idtr times 6 db 0
 bios_real_idtr dw 0x03FF
                 dd 0
